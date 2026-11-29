@@ -816,7 +816,7 @@ jobs:
           # 4. 下载 MusicDatabase 的 tarball
           tarball_tmp="$RUNNER_TEMP/$TARBALL_NAME"
           download_tarball() {
-            curl -fL --connect-timeout 30 --max-time 1800 \
+            curl -fL --connect-timeout 30 --max-time 780 \
               -H "Accept: application/vnd.github+json" \
               ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
               "https://api.github.com/repos/$OWNER/$REPO/tarball/$gh_sha" \
