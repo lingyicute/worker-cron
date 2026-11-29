@@ -12,7 +12,7 @@ on:
       clean_huggingface:
         description: >-
           清理 huggingface：勾选后跳过所有其它平台（以及常规的 Hugging Face tarball 同步），
-          只把 Hugging Face 仓库默认分支的全部历史压成一个 commit 并 force push 回去。
+          对 Hugging Face 仓库执行 super-squash（历史压成 1 个 commit）并永久删除旧的 LFS 文件，释放存储空间。
           仅手动触发时有效。
         type: boolean
         default: false
@@ -845,10 +845,12 @@ jobs:
           retry git push -q origin HEAD
           echo "synced $TARBALL_NAME ($gh_sha) -> Hugging Face ($HF_OWNER/$HF_SPACE)"
 
-  # 勾选 clean_huggingface 时唯一会运行的任务：
-  # 把 Hugging Face 仓库默认分支的所有历史压成 1 个 commit，然后 force push 回去。
+  # 勾选 clean_huggingface 时释放 Hugging Face 存储空间。
+  #     1) POST /api/datasets/{repo}/super-squash/{branch}  把历史压成 1 个 commit
+  #     2) GET  /api/datasets/{repo}/lfs-files              列出仓库内全部 LFS 对象
+  #     3) POST /api/datasets/{repo}/lfs-files/batch        永久删除不再被 HEAD 引用的旧 LFS 对象
   clean-huggingface:
-    name: Squash Hugging Face history - ${{ matrix.repo }} (force push)
+    name: Free Hugging Face storage - ${{ matrix.repo }} (super-squash + delete old LFS)
     needs: gate
     if: ${{ needs.gate.outputs.clean_hf == 'true' }}
     runs-on: ubuntu-slim
@@ -861,7 +863,7 @@ jobs:
         repo: [repoPackage, MusicDatabase]
 
     steps:
-      - name: Squash all history into one commit and force push
+      - name: Super-squash history and permanently delete old LFS files
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE: ${{ matrix.repo }}
@@ -873,6 +875,7 @@ jobs:
           TARBALL_NAME="$HF_SPACE.tar.gz"
           HF_USER=lingyicute
           MAX_ATTEMPTS=5
+          HF_API="https://huggingface.co/api/datasets/$HF_OWNER/$HF_SPACE"
 
           if [ -z "$HF_TOKEN" ]; then
             echo "::error::Secret HF_TOKEN is not set (needed for Hugging Face)"
@@ -893,7 +896,29 @@ jobs:
             done
           }
 
-          # 1. 完整克隆（不拉 LFS 对象，只取指针文件）
+          # 单次 HF API 调用：2xx 成功（响应体写到 $2，响应头写到 $3）；其它状态码返回非 0 以触发 retry
+          # 用法: hf_call METHOD BODY_OUT HDR_OUT URL [JSON]
+          hf_call() {
+            local method=$1 out=$2 hdr=$3 url=$4 data=${5:-} code
+            if [ -n "$data" ]; then
+              code=$(curl -sS -X "$method" -o "$out" -D "$hdr" -w '%{http_code}' \
+                -H "Authorization: Bearer $HF_TOKEN" -H "Content-Type: application/json" \
+                --data "$data" "$url") || code=000
+            else
+              code=$(curl -sS -X "$method" -o "$out" -D "$hdr" -w '%{http_code}' \
+                -H "Authorization: Bearer $HF_TOKEN" "$url") || code=000
+            fi
+            case "$code" in
+              2??) return 0 ;;
+            esac
+            echo "  HTTP $code from $method $url: $(head -c 300 "$out" 2>/dev/null)" >&2
+            return 1
+          }
+
+          body="$RUNNER_TEMP/hf.body"
+          hdr="$RUNNER_TEMP/hf.hdr"
+
+          # 1. 克隆（不拉 LFS 对象，只取指针文件），读取分支、提交数、当前 tarball 指针
           hf_url="https://$HF_USER:$HF_TOKEN@huggingface.co/datasets/$HF_OWNER/$HF_SPACE.git"
           work_dir="$RUNNER_TEMP/hf-clean"
           rm -rf "$work_dir"
@@ -909,35 +934,77 @@ jobs:
           count=$(git rev-list --count HEAD)
           echo "Hugging Face $HF_OWNER/$HF_SPACE: branch=$branch, sha=$old_sha, commits=$count"
 
-          if [ "$count" -le 1 ]; then
-            echo "already a single commit, nothing to clean"
-            exit 0
+          # 当前 HEAD 里 tarball 的 LFS 指针（git show 不会触发 smudge，输出的就是指针文本）
+          current_oid=$(git show "HEAD:$TARBALL_NAME" 2>/dev/null | sed -n 's/^oid sha256://p' | head -n1 || true)
+          if [ -z "$current_oid" ]; then
+            echo "::warning::$TARBALL_NAME 在 HEAD 中不是 LFS 指针，跳过「删除旧 LFS 文件」步骤（只做 super-squash）"
+          else
+            echo "current LFS oid ($TARBALL_NAME): $current_oid"
           fi
 
-          # 2. 直接复用当前 HEAD 的 tree 生成一个无父提交的新 commit：
-          #    不经过任何 filter，LFS 指针原样保留，服务器上已有的 LFS 对象继续有效。
-          export GIT_AUTHOR_NAME="lingyicute" GIT_AUTHOR_EMAIL="xlyxinglinyi@gmail.com"
-          export GIT_COMMITTER_NAME="lingyicute" GIT_COMMITTER_EMAIL="xlyxinglinyi@gmail.com"
+          # 2. super-squash：把整个分支历史压成 1 个 commit（服务端完成，会释放旧版本占用的存储）
           #    同时把「最近一次改动 tarball 的提交信息」带进新提交：常规同步靠它里面的
           #    GitHub commit sha 判断 up-to-date，否则清理后下一次同步会重复上传 tarball。
-          last_sync_msg=$(git log -n 1 --pretty=%B -- "$TARBALL_NAME" || true)
-          squash_msg="chore: squash history ($count commits -> 1)"
-          if [ -n "$last_sync_msg" ]; then
-            squash_msg+=$'\n\n'"Last tarball commit: $last_sync_msg"
+          if [ "$count" -gt 1 ]; then
+            last_sync_msg=$(git log -n 1 --pretty=%B -- "$TARBALL_NAME" || true)
+            squash_msg="chore: squash history ($count commits -> 1)"
+            if [ -n "$last_sync_msg" ]; then
+              squash_msg+=$'\n\n'"Last tarball commit: $last_sync_msg"
+            fi
+            branch_enc=$(jq -rn --arg b "$branch" '$b|@uri')
+            payload=$(jq -cn --arg m "$squash_msg" '{message: $m}')
+            echo "::warning title=SUPER-SQUASH Hugging Face::$HF_OWNER/$HF_SPACE/$branch: $old_sha ($count commits) -> 1 commit"
+            retry hf_call POST "$body" "$hdr" "$HF_API/super-squash/$branch_enc" "$payload"
+            echo "super-squashed $count commits -> 1 on $HF_OWNER/$HF_SPACE@$branch"
+          else
+            echo "already a single commit, skip super-squash"
           fi
-          new_sha=$(git commit-tree "HEAD^{tree}" -m "$squash_msg")
-          echo "squashed commit: $new_sha"
 
-          # 3. force push（--force-with-lease 锁定刚才克隆到的 sha，期间有人改动则拒绝覆盖）
-          echo "::warning title=FORCE PUSH Hugging Face::$HF_OWNER/$HF_SPACE/$branch: $old_sha ($count commits) -> $new_sha (1 commit)"
-          retry git push -q --force-with-lease="refs/heads/$branch:$old_sha" \
-            origin "$new_sha:refs/heads/$branch"
+          # 3. 列出所有 LFS 对象（分页：Link 响应头里的 rel="next"）
+          lfs_all="$RUNNER_TEMP/lfs-all.jsonl"
+          : > "$lfs_all"
+          next="$HF_API/lfs-files"
+          while [ -n "$next" ]; do
+            retry hf_call GET "$body" "$hdr" "$next"
+            jq -c '.[]' "$body" >> "$lfs_all"
+            next=$(tr -d '\r' < "$hdr" | sed -n 's/^[Ll]ink:.*<\([^>]*\)>; *rel="next".*/\1/p' | head -n1 || true)
+          done
+          total_n=$(wc -l < "$lfs_all")
+          total_size=$(jq -s 'map(.size) | add // 0' "$lfs_all")
+          echo "LFS objects before cleanup: $total_n files, $total_size bytes"
 
-          echo "squashed $count commits -> 1 on Hugging Face ($HF_OWNER/$HF_SPACE@$branch)"
+          if [ -z "$current_oid" ]; then
+            echo "no current LFS pointer known, skip deleting LFS files"
+            exit 0
+          fi
+          # 安全检查：列表里必须能找到当前在用的对象，否则不删（避免列表不完整时误删一切）
+          if ! jq -e --arg o "$current_oid" 'select(.oid == $o)' "$lfs_all" >/dev/null; then
+            echo "::error::current LFS object $current_oid not found in lfs-files list; refusing to delete anything"
+            exit 1
+          fi
+
+          # 4. 永久删除「oid 不是当前在用对象」的 LFS 文件（按 fileOid 去重，每批 1000）
+          del_list="$RUNNER_TEMP/lfs-del.json"
+          jq -s --arg o "$current_oid" '
+            (map(select(.oid == $o) | .fileOid) | unique) as $keep
+            | map(select((.oid != $o) and ((.fileOid as $f | $keep | index($f)) | not)))
+            | unique_by(.fileOid)' "$lfs_all" > "$del_list"
+          del_n=$(jq 'length' "$del_list")
+          del_size=$(jq 'map(.size) | add // 0' "$del_list")
+          echo "stale LFS objects to delete: $del_n files, $del_size bytes"
+
+          if [ "$del_n" -gt 0 ]; then
+            for start in $(seq 0 1000 $((del_n - 1))); do
+              payload=$(jq -c --argjson s "$start" \
+                '{deletions: {sha: (.[$s:$s+1000] | map(.fileOid)), rewriteHistory: true}}' "$del_list")
+              retry hf_call POST "$body" "$hdr" "$HF_API/lfs-files/batch" "$payload"
+              echo "  deleted batch starting at $start"
+            done
+          fi
+
           {
-            echo "### :broom: Hugging Face history squashed"
-            echo "- repo: \`$HF_OWNER/$HF_SPACE\` (\`$branch\`)"
-            echo "- commits: $count -> 1"
-            echo "- old HEAD: \`$old_sha\`"
-            echo "- new HEAD: \`$new_sha\`"
+            echo "### :broom: Hugging Face storage released - \`$HF_OWNER/$HF_SPACE\`"
+            echo "- branch: \`$branch\`, commits: $count -> 1"
+            echo "- kept LFS object: \`$current_oid\`"
+            echo "- LFS files deleted: $del_n ($del_size bytes)"
           } >> "$GITHUB_STEP_SUMMARY"
