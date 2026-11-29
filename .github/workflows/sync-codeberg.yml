@@ -848,23 +848,29 @@ jobs:
   # 勾选 clean_huggingface 时唯一会运行的任务：
   # 把 Hugging Face 仓库默认分支的所有历史压成 1 个 commit，然后 force push 回去。
   clean-huggingface:
-    name: Squash Hugging Face history (force push)
+    name: Squash Hugging Face history - ${{ matrix.repo }} (force push)
     needs: gate
     if: ${{ needs.gate.outputs.clean_hf == 'true' }}
     runs-on: ubuntu-slim
     permissions:
       contents: read
 
+    strategy:
+      fail-fast: false   # 一个仓库清理失败不影响另一个
+      matrix:
+        repo: [repoPackage, MusicDatabase]
+
     steps:
       - name: Squash all history into one commit and force push
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ matrix.repo }}
         run: |
           set -euo pipefail
           export GIT_TERMINAL_PROMPT=0
 
           HF_OWNER=lingyicute
-          HF_SPACE=repoPackage
+          TARBALL_NAME="$HF_SPACE.tar.gz"
           HF_USER=lingyicute
           MAX_ATTEMPTS=5
 
@@ -894,6 +900,10 @@ jobs:
           GIT_LFS_SKIP_SMUDGE=1 retry git clone -q "$hf_url" "$work_dir"
           cd "$work_dir"
 
+          if ! git rev-parse --verify -q HEAD >/dev/null; then
+            echo "Hugging Face $HF_OWNER/$HF_SPACE is empty, nothing to clean"
+            exit 0
+          fi
           branch=$(git symbolic-ref --short HEAD)
           old_sha=$(git rev-parse HEAD)
           count=$(git rev-list --count HEAD)
@@ -908,7 +918,14 @@ jobs:
           #    不经过任何 filter，LFS 指针原样保留，服务器上已有的 LFS 对象继续有效。
           export GIT_AUTHOR_NAME="lingyicute" GIT_AUTHOR_EMAIL="xlyxinglinyi@gmail.com"
           export GIT_COMMITTER_NAME="lingyicute" GIT_COMMITTER_EMAIL="xlyxinglinyi@gmail.com"
-          new_sha=$(git commit-tree "HEAD^{tree}" -m "chore: squash history ($count commits -> 1)")
+          #    同时把「最近一次改动 tarball 的提交信息」带进新提交：常规同步靠它里面的
+          #    GitHub commit sha 判断 up-to-date，否则清理后下一次同步会重复上传 tarball。
+          last_sync_msg=$(git log -n 1 --pretty=%B -- "$TARBALL_NAME" || true)
+          squash_msg="chore: squash history ($count commits -> 1)"
+          if [ -n "$last_sync_msg" ]; then
+            squash_msg+=$'\n\n'"Last tarball commit: $last_sync_msg"
+          fi
+          new_sha=$(git commit-tree "HEAD^{tree}" -m "$squash_msg")
           echo "squashed commit: $new_sha"
 
           # 3. force push（--force-with-lease 锁定刚才克隆到的 sha，期间有人改动则拒绝覆盖）
