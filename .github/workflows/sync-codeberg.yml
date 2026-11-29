@@ -9,6 +9,13 @@ on:
           打印警告并 force push（用 GitHub 覆盖镜像站）。仅手动触发时有效。
         type: boolean
         default: false
+      clean_huggingface:
+        description: >-
+          清理 huggingface：勾选后跳过所有其它平台（以及常规的 Hugging Face tarball 同步），
+          只把 Hugging Face 仓库默认分支的全部历史压成一个 commit 并 force push 回去。
+          仅手动触发时有效。
+        type: boolean
+        default: false
   push:
     branches: [main]
 
@@ -23,8 +30,12 @@ jobs:
     runs-on: ubuntu-slim
     outputs:
       quiet: ${{ steps.window.outputs.quiet }}
+      clean_hf: ${{ steps.window.outputs.clean_hf }}
     steps:
       - id: window
+        env:
+          # 仅手动触发且勾选 clean_huggingface 时为 true
+          CLEAN_HF: ${{ github.event_name == 'workflow_dispatch' && inputs.clean_huggingface == true }}
         run: |
           hour=$(TZ=Asia/Shanghai date +%-H)
           if [ "${{ github.event_name }}" != "workflow_dispatch" ] \
@@ -34,12 +45,13 @@ jobs:
             quiet=false
           fi
           echo "UTC+8 当前小时: $hour, quiet=$quiet"
+          echo "clean_hf=$CLEAN_HF" >> "$GITHUB_OUTPUT"
           echo "quiet=$quiet" >> "$GITHUB_OUTPUT"
 
   sync:
     name: Sync to ${{ matrix.name }}
     needs: gate
-    if: ${{ needs.gate.outputs.quiet != 'true' }}
+    if: ${{ needs.gate.outputs.quiet != 'true' && needs.gate.outputs.clean_hf != 'true' }}
     runs-on: ubuntu-slim
     permissions:
       contents: read
@@ -646,7 +658,7 @@ jobs:
   sync-huggingface:
     name: Sync repoPackage tarball to Hugging Face
     needs: gate
-    if: ${{ needs.gate.outputs.quiet != 'true' }}
+    if: ${{ needs.gate.outputs.quiet != 'true' && needs.gate.outputs.clean_hf != 'true' }}
     runs-on: ubuntu-slim
     permissions:
       contents: read
@@ -737,3 +749,83 @@ jobs:
           git commit -q -m "chore: sync $REPO tarball ($gh_sha)"
           retry git push -q origin HEAD
           echo "synced $TARBALL_NAME ($gh_sha) -> Hugging Face ($HF_OWNER/$HF_SPACE)"
+
+  # 勾选 clean_huggingface 时唯一会运行的任务：
+  # 把 Hugging Face 仓库默认分支的所有历史压成 1 个 commit，然后 force push 回去。
+  clean-huggingface:
+    name: Squash Hugging Face history (force push)
+    needs: gate
+    if: ${{ needs.gate.outputs.clean_hf == 'true' }}
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+
+    steps:
+      - name: Squash all history into one commit and force push
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+
+          HF_OWNER=lingyicute
+          HF_SPACE=repoPackage
+          HF_USER=lingyicute
+          MAX_ATTEMPTS=5
+
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Secret HF_TOKEN is not set (needed for Hugging Face)"
+            exit 1
+          fi
+
+          # 通用重试：指数退避 15s / 30s / 60s / 120s
+          retry() {
+            local n=1 delay=15
+            until "$@"; do
+              if [ "$n" -ge "$MAX_ATTEMPTS" ]; then
+                return 1
+              fi
+              echo "  attempt $n failed, retrying in ${delay}s: $1 $2" >&2
+              sleep "$delay"
+              n=$((n + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          # 1. 完整克隆（不拉 LFS 对象，只取指针文件）
+          hf_url="https://$HF_USER:$HF_TOKEN@huggingface.co/datasets/$HF_OWNER/$HF_SPACE.git"
+          work_dir="$RUNNER_TEMP/hf-clean"
+          rm -rf "$work_dir"
+          GIT_LFS_SKIP_SMUDGE=1 retry git clone -q "$hf_url" "$work_dir"
+          cd "$work_dir"
+
+          branch=$(git symbolic-ref --short HEAD)
+          old_sha=$(git rev-parse HEAD)
+          count=$(git rev-list --count HEAD)
+          echo "Hugging Face $HF_OWNER/$HF_SPACE: branch=$branch, sha=$old_sha, commits=$count"
+
+          if [ "$count" -le 1 ]; then
+            echo "already a single commit, nothing to clean"
+            exit 0
+          fi
+
+          # 2. 直接复用当前 HEAD 的 tree 生成一个无父提交的新 commit：
+          #    不经过任何 filter，LFS 指针原样保留，服务器上已有的 LFS 对象继续有效。
+          export GIT_AUTHOR_NAME="lingyicute" GIT_AUTHOR_EMAIL="xlyxinglinyi@gmail.com"
+          export GIT_COMMITTER_NAME="lingyicute" GIT_COMMITTER_EMAIL="xlyxinglinyi@gmail.com"
+          new_sha=$(git commit-tree "HEAD^{tree}" -m "chore: squash history ($count commits -> 1)")
+          echo "squashed commit: $new_sha"
+
+          # 3. force push（--force-with-lease 锁定刚才克隆到的 sha，期间有人改动则拒绝覆盖）
+          echo "::warning title=FORCE PUSH Hugging Face::$HF_OWNER/$HF_SPACE/$branch: $old_sha ($count commits) -> $new_sha (1 commit)"
+          retry git push -q --force-with-lease="refs/heads/$branch:$old_sha" \
+            origin "$new_sha:refs/heads/$branch"
+
+          echo "squashed $count commits -> 1 on Hugging Face ($HF_OWNER/$HF_SPACE@$branch)"
+          {
+            echo "### :broom: Hugging Face history squashed"
+            echo "- repo: \`$HF_OWNER/$HF_SPACE\` (\`$branch\`)"
+            echo "- commits: $count -> 1"
+            echo "- old HEAD: \`$old_sha\`"
+            echo "- new HEAD: \`$new_sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
