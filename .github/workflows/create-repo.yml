@@ -1,0 +1,626 @@
+name: Create new repos on mirrors (Codeberg / GitLab / Gitea / Framagit / GitGud / Bitbucket / Tangled / Gitoro / SourceForge / Launchpad / Hugging Face)
+
+# 手动触发：输入一个或几个 GitHub 仓库名，在每个平台上尝试创建同名仓库。
+#   1. 先用各平台的官方 REST API 创建（能带 description 的都带上，description 取自 GitHub 仓库）；
+#   2. API 创建失败（接口被禁用 / 权限不足 / 平台没有可用的创建接口）时，
+#      回退到通用的 push-to-create：把 GitHub 默认分支推到目标站的新仓库地址，
+#      由目标站在收到 push 时自动建库（Gitea / GitLab / Launchpad 支持）；
+#      Gitea / GitLab 推送建库后再用 API 补上 description 并设为 public。
+#   3. 已存在的仓库视为成功（幂等），不会覆盖任何东西。
+# 凭据沿用 sync-codeberg.yml 里已有的 secrets；仅 Bitbucket 额外需要
+# secret BITBUCKET_EMAIL（Bitbucket API token 走 REST API 必须用 邮箱:token 的 Basic 认证）。
+on:
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: >-
+          GitHub 仓库名，一个或多个，用空格 / 逗号 / 换行分隔。
+          可写 name、lingyicute/name 或完整的 https://github.com/lingyicute/name。
+        type: string
+        required: true
+      only:
+        description: >-
+          可选：只处理这些平台（逗号分隔，名称同 job 名，如 "Codeberg,GitLab"）。留空 = 所有平台。
+        type: string
+        required: false
+        default: ''
+      include_huggingface:
+        description: >-
+          同时在 Hugging Face 创建同名 dataset 仓库。
+        type: boolean
+        default: false
+      dry_run:
+        description: 演练：解析输入、读取 GitHub 描述并打印将要做的事，不调用任何目标站 API / push。
+        type: boolean
+        default: false
+
+concurrency:
+  group: create-mirror-repos
+  cancel-in-progress: false
+
+jobs:
+  create:
+    name: Create on ${{ matrix.name }}
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Codeberg
+            kind: gitea
+            host: codeberg.org
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: CODEBERG_TOKEN
+          - name: Codefloe
+            kind: gitea
+            host: codefloe.com
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: CODEFLOE_TOKEN
+          - name: Disroot
+            kind: gitea
+            host: git.disroot.org
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: DR_TOKEN
+          - name: envs
+            kind: gitea
+            host: git.envs.net
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: ENVS_TK
+          - name: pub.solar
+            kind: gitea
+            host: git.pub.solar
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: PUBSOLAR_TOKEN
+          - name: OpenCommit
+            kind: gitea
+            host: opencommit.eu
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: OC
+          - name: tildegit
+            kind: gitea
+            host: tildegit.org
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: TILDE
+          - name: GitLab
+            kind: gitlab
+            host: gitlab.com
+            owner: lingyicute
+            git_user: oauth2
+            token_secret: GITLAB_TOKEN
+          - name: Gitea
+            kind: gitea
+            host: gitea.com
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: GITEA_TOKEN
+          - name: Framagit
+            kind: gitlab
+            host: framagit.org
+            owner: lingyicute
+            git_user: oauth2
+            token_secret: FRAMAGIT_TOKEN
+          - name: GitGud
+            kind: gitlab
+            host: gitgud.io
+            owner: lingyicute
+            git_user: oauth2
+            token_secret: GITGUD_TOKEN
+          - name: git.gay
+            kind: gitea
+            host: git.gay
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: GAY
+          - name: bolha.dev
+            kind: gitea
+            host: bolha.dev
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: BOLHA
+          - name: Bitbucket
+            kind: bitbucket
+            host: bitbucket.org
+            owner: lingyicute
+            git_user: x-bitbucket-api-token-auth
+            token_secret: BITBUCKET_TOKEN
+          - name: Tangled
+            kind: tangled
+            host: tangled.org
+            owner: lingyicute.tngl.sh
+            git_user: git
+            token_secret: TANGLED_SSH_KEY
+          - name: Gitoro
+            kind: gitoro
+            host: gitoro.com
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: GITORO
+          - name: SourceForge
+            kind: sourceforge
+            host: git.code.sf.net
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: TANGLED_SSH_KEY
+          - name: Launchpad
+            kind: launchpad
+            host: git.launchpad.net
+            owner: 92lyi
+            git_user: 92lyi
+            token_secret: LAUNCHPAD_SSH
+          - name: HuggingFace
+            kind: huggingface
+            host: huggingface.co
+            owner: lingyicute
+            git_user: lingyicute
+            token_secret: HF_TOKEN
+    steps:
+      - name: Create repos
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_NAME: ${{ matrix.name }}
+          TARGET_KIND: ${{ matrix.kind }}
+          TARGET_HOST: ${{ matrix.host }}
+          TARGET_OWNER: ${{ matrix.owner }}
+          TARGET_GIT_USER: ${{ matrix.git_user }}
+          TARGET_TOKEN: ${{ secrets[matrix.token_secret] }}
+          TOKEN_SECRET_NAME: ${{ matrix.token_secret }}
+          # Bitbucket API token 走 REST API 需要 Atlassian 邮箱（不设则退回 Bearer，适用于 workspace access token）
+          BITBUCKET_EMAIL: ${{ secrets.BITBUCKET_EMAIL || vars.BITBUCKET_EMAIL }}
+          REPOS_INPUT: ${{ inputs.repos }}
+          ONLY_INPUT: ${{ inputs.only }}
+          INCLUDE_HF: ${{ inputs.include_huggingface }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          # ------------------------------------------------------------------
+          # 各平台创建仓库的 API（均创建在 token 所属账号下，public，不初始化任何文件）：
+          #   Gitea 系  POST https://{host}/api/v1/user/repos
+          #             {name, description, private:false, auto_init:false, default_branch}
+          #             201 = 创建成功；409 = 已存在
+          #   GitLab 系 POST https://{host}/api/v4/projects
+          #             {name, path, description, visibility:"public", initialize_with_readme:false}
+          #             201 = 创建成功；400 "has already been taken" = 已存在
+          #   Bitbucket POST https://api.bitbucket.org/2.0/repositories/{workspace}/{slug}
+          #             {scm:"git", name, description, is_private:false}
+          #   Gitoro    POST https://api.gitoro.com/v1/workspaces/{workspace}/repositories
+          #             {name, description, is_public:true}；201 / 409 = 已存在
+          #   HF        POST https://huggingface.co/api/repos/create
+          #             {type:"dataset", name, private:false}（HF 创建接口没有 description 字段）
+          #   Tangled / SourceForge / Launchpad
+          #             直接走 push-to-create。
+          # 回退：API 创建失败（且不是认证失败）-> 把 GitHub 默认分支 push 到新仓库地址。
+          # ------------------------------------------------------------------
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_AUTHOR_NAME=lingyicute GIT_AUTHOR_EMAIL=xlyxinglinyi@gmail.com
+          export GIT_COMMITTER_NAME=lingyicute GIT_COMMITTER_EMAIL=xlyxinglinyi@gmail.com
+
+          GH_OWNER_DEFAULT=lingyicute
+          MAX_ATTEMPTS=4
+          HF_REPO_TYPE=dataset      # sync 工作流里 HF 用的是 datasets/{owner}/{name}
+          BODY="$RUNNER_TEMP/http.body"
+          HDR="$RUNNER_TEMP/http.hdr"
+          PUSH_ERR="$RUNNER_TEMP/push.err"
+
+          log() { echo "[$TARGET_NAME] $*"; }
+
+          # ---- 0. 平台过滤 -------------------------------------------------
+          lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+          trim() { local s=$1; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+
+          selected=1
+          only_set=0
+          if [ -n "$(trim "$ONLY_INPUT")" ]; then
+            only_set=1
+            selected=0
+            IFS=',' read -ra only_arr <<<"$ONLY_INPUT"
+            for o in "${only_arr[@]}"; do
+              if [ "$(lc "$(trim "$o")")" = "$(lc "$TARGET_NAME")" ]; then selected=1; fi
+            done
+          fi
+          if [ "$TARGET_KIND" = huggingface ] && [ "$INCLUDE_HF" != true ] && [ "$only_set" = 0 ]; then
+            selected=0
+          fi
+          if [ "$selected" = 0 ]; then
+            log "not selected (only='$ONLY_INPUT', include_huggingface=$INCLUDE_HF) - skipping"
+            exit 0
+          fi
+
+          # ---- 1. 解析输入的仓库列表 --------------------------------------
+          mapfile -t entries < <(
+            printf '%s' "$REPOS_INPUT" | tr ',;[:space:]' '\n' \
+              | sed -E 's#^(https?://)?(www\.)?github\.com/##; s#\.git$##; s#/+$##' \
+              | sed -E "s#^$GH_OWNER_DEFAULT/##I" \
+              | sed '/^$/d' | awk '!seen[$0]++'
+          )
+          if [ "${#entries[@]}" -eq 0 ]; then
+            echo "::error::No repository names given in input 'repos'"
+            exit 1
+          fi
+
+          if [ -z "$TARGET_TOKEN" ]; then
+            echo "::warning title=$TARGET_NAME::Secret $TOKEN_SECRET_NAME is not set - skipping $TARGET_NAME"
+            {
+              echo "### $TARGET_NAME"
+              echo "Secret \`$TOKEN_SECRET_NAME\` is not set - skipped."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # ---- 2. SSH 私钥（Tangled / SourceForge / Launchpad）-------------
+          if [ "$TARGET_KIND" = tangled ] || [ "$TARGET_KIND" = sourceforge ] || [ "$TARGET_KIND" = launchpad ]; then
+            if ! command -v ssh >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1; then
+              SUDO=""; command -v sudo >/dev/null 2>&1 && SUDO=sudo
+              $SUDO apt-get update -qq && $SUDO apt-get install -y -qq openssh-client
+            fi
+            ssh_dir="$RUNNER_TEMP/ssh-$TARGET_KIND"
+            mkdir -p "$ssh_dir"
+            chmod 700 "$ssh_dir"
+            printf '%s\n' "$TARGET_TOKEN" | tr -d '\r' > "$ssh_dir/id"
+            chmod 600 "$ssh_dir/id"
+            if ! ssh-keygen -y -f "$ssh_dir/id" >/dev/null 2>&1; then
+              echo "::error::$TOKEN_SECRET_NAME is not a valid unencrypted SSH private key"
+              exit 1
+            fi
+            export GIT_SSH_COMMAND="ssh -i $ssh_dir/id -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$ssh_dir/known_hosts -o ConnectTimeout=30 -o ServerAliveInterval=15"
+          fi
+
+          # ---- 3. HTTP 认证参数 / API 基址 --------------------------------
+          AUTH_ARGS=()
+          API=""
+          case "$TARGET_KIND" in
+            gitea)       API="https://$TARGET_HOST/api/v1";  AUTH_ARGS=(-H "Authorization: token $TARGET_TOKEN") ;;
+            gitlab)      API="https://$TARGET_HOST/api/v4";  AUTH_ARGS=(-H "PRIVATE-TOKEN: $TARGET_TOKEN") ;;
+            gitoro)      API="https://api.$TARGET_HOST/v1";  AUTH_ARGS=(-H "Authorization: Bearer $TARGET_TOKEN") ;;
+            huggingface) API="https://$TARGET_HOST/api";     AUTH_ARGS=(-H "Authorization: Bearer $TARGET_TOKEN") ;;
+            bitbucket)
+              API="https://api.bitbucket.org/2.0"
+              if [ -n "${BITBUCKET_EMAIL:-}" ]; then
+                AUTH_ARGS=(-u "$BITBUCKET_EMAIL:$TARGET_TOKEN")
+              else
+                AUTH_ARGS=(-H "Authorization: Bearer $TARGET_TOKEN")
+                echo "::notice title=Bitbucket::BITBUCKET_EMAIL not set, using Bearer auth (works for workspace access tokens only; API tokens need an email)"
+              fi
+              ;;
+          esac
+
+          urlenc() { jq -rn --arg s "$1" '$s|@uri'; }
+          body_msg() { head -c 300 "$BODY" 2>/dev/null | tr '\r\n' '  '; }
+
+          # 单次 API 调用，结果放 HTTP_CODE / $BODY；429 / 5xx / 网络错误时指数退避重试
+          HTTP_CODE=000
+          req() {
+            local method=$1 url=$2 data=${3:-} n=1 wait
+            local args=(-sS -o "$BODY" -D "$HDR" -w '%{http_code}' --connect-timeout 30 --max-time 120
+                        -X "$method" -H 'Accept: application/json')
+            args+=("${AUTH_ARGS[@]}")
+            if [ -n "$data" ]; then args+=(-H 'Content-Type: application/json' --data "$data"); fi
+            while :; do
+              HTTP_CODE=$(curl "${args[@]}" "$url") || HTTP_CODE=000
+              case "$HTTP_CODE" in
+                429|5??|000)
+                  if [ "$n" -lt "$MAX_ATTEMPTS" ]; then
+                    wait=$(awk -F': ' 'tolower($1)=="retry-after"{gsub(/\r/,"",$2); print $2}' "$HDR" 2>/dev/null | tail -n1)
+                    case "$wait" in ''|*[!0-9]*) wait=$((10 * 2 ** (n - 1)));; esac
+                    [ "$wait" -gt 120 ] && wait=120
+                    echo "  HTTP $HTTP_CODE from $TARGET_NAME, retrying in ${wait}s" >&2
+                    sleep "$wait"
+                    n=$((n + 1))
+                    continue
+                  fi
+                  ;;
+              esac
+              return 0
+            done
+          }
+
+          AUTH_FAILED=0
+          NOTE=""
+          # 创建请求后统一判定：0 = 创建成功，10 = 已存在，1 = 失败（交给回退流程）
+          classify_create() {
+            case "$HTTP_CODE" in 200|201) return 0 ;; esac
+            if [ "$HTTP_CODE" = 409 ] \
+              || grep -Eqi 'already (been taken|exists|created)|name already|is already taken' "$BODY" 2>/dev/null; then
+              return 10
+            fi
+            if [ "$HTTP_CODE" = 401 ]; then AUTH_FAILED=1; fi
+            NOTE="API HTTP $HTTP_CODE: $(body_msg)"
+            echo "  create via API failed: $NOTE" >&2
+            return 1
+          }
+
+          # ---- 4. 各平台的 API 创建函数 -----------------------------------
+          create_gitea() {
+            req GET "$API/repos/$TARGET_OWNER/$name"
+            if [ "$HTTP_CODE" = 200 ]; then return 10; fi
+            local payload
+            payload=$(jq -cn --arg n "$name" --arg d "$desc" --arg b "$branch" \
+              '{name:$n, description:$d, private:false, auto_init:false}
+               + (if $b != "" then {default_branch:$b} else {} end)')
+            req POST "$API/user/repos" "$payload"
+            classify_create
+          }
+
+          create_gitlab() {
+            req GET "$API/projects/$(urlenc "$TARGET_OWNER/$name")"
+            if [ "$HTTP_CODE" = 200 ]; then return 10; fi
+            # GitLab 的 name 必须以字母 / 数字 / 下划线开头（如 .github 不行），path 保持原名
+            local gl_name payload
+            gl_name=$(printf '%s' "$name" | sed -E 's/^[^A-Za-z0-9_]+//')
+            [ -n "$gl_name" ] || gl_name=$name
+            payload=$(jq -cn --arg n "$gl_name" --arg p "$name" --arg d "$desc" \
+              '{name:$n, path:$p, description:$d, visibility:"public", initialize_with_readme:false}')
+            req POST "$API/projects" "$payload"
+            classify_create
+          }
+
+          create_bitbucket() {
+            local slug
+            slug=$(lc "$name" | sed -E 's/[^a-z0-9_.-]+/-/g')
+            req GET "$API/repositories/$TARGET_OWNER/$slug"
+            if [ "$HTTP_CODE" = 200 ]; then return 10; fi
+            local payload
+            payload=$(jq -cn --arg n "$name" --arg d "$desc" \
+              '{scm:"git", name:$n, description:$d, is_private:false}')
+            req POST "$API/repositories/$TARGET_OWNER/$slug" "$payload"
+            classify_create
+          }
+
+          create_gitoro() {
+            local payload
+            payload=$(jq -cn --arg n "$name" --arg d "$desc" \
+              '{name:$n, description:$d, is_public:true}')
+            req POST "$API/workspaces/$TARGET_OWNER/repositories" "$payload"
+            classify_create
+          }
+
+          create_huggingface() {
+            local payload
+            payload=$(jq -cn --arg n "$name" --arg t "$HF_REPO_TYPE" '{type:$t, name:$n, private:false}')
+            req POST "$API/repos/create" "$payload"
+            classify_create
+          }
+
+          # ---- 5. 通用 push-to-create 回退 --------------------------------
+          LOCAL=""
+          PUSH_SHA=""
+          PUSH_BRANCH=""
+          # 从 GitHub 取默认分支（完整历史，保证之后的 sync 是纯追加）到本地裸仓库
+          prepare_local() {
+            if [ -n "$LOCAL" ]; then return 0; fi
+            local gh_url heads ref
+            gh_url="https://x-access-token:$GH_TOKEN@github.com/$gh_owner/$name.git"
+            if ! heads=$(git ls-remote --heads "$gh_url" 2>/dev/null); then
+              NOTE="cannot read GitHub repo for push fallback"
+              return 1
+            fi
+            if [ -z "$heads" ]; then
+              # 不推送合成提交：否则 GitHub 之后有了真实历史，镜像会变成「非祖先」而需要 force push
+              NOTE="GitHub repo is empty (no commits); nothing to push-to-create with"
+              return 1
+            fi
+            if printf '%s\n' "$heads" | awk -v r="refs/heads/$branch" '$2==r{f=1} END{exit !f}'; then
+              ref=$branch
+            else
+              ref=$(printf '%s\n' "$heads" | awk 'NR==1{sub("^refs/heads/","",$2); print $2}')
+            fi
+            local dir="$RUNNER_TEMP/src-$name.git"
+            rm -rf "$dir"
+            git init -q --bare "$dir"
+            if ! git -C "$dir" fetch -q --no-tags "$gh_url" "+refs/heads/$ref:refs/heads/$ref" 2>"$PUSH_ERR"; then
+              NOTE="fetch from GitHub failed: $(head -c 200 "$PUSH_ERR")"
+              return 1
+            fi
+            LOCAL=$dir
+            PUSH_BRANCH=$ref
+            PUSH_SHA=$(git -C "$dir" rev-parse "refs/heads/$ref")
+            return 0
+          }
+
+          target_git_url() {
+            case "$TARGET_KIND" in
+              gitea|gitlab|gitoro)
+                printf 'https://%s:%s@%s/%s/%s.git' "$TARGET_GIT_USER" "$TARGET_TOKEN" "$TARGET_HOST" "$TARGET_OWNER" "$name" ;;
+              bitbucket)
+                printf 'https://%s:%s@%s/%s/%s.git' "$TARGET_GIT_USER" "$TARGET_TOKEN" "$TARGET_HOST" "$TARGET_OWNER" \
+                  "$(lc "$name" | sed -E 's/[^a-z0-9_.-]+/-/g')" ;;
+              tangled)
+                printf 'ssh://%s@%s/%s/%s' "$TARGET_GIT_USER" "$TARGET_HOST" "$TARGET_OWNER" "$(lc "$name")" ;;
+              sourceforge)
+                printf 'ssh://%s@%s/p/%s/code' "$TARGET_GIT_USER" "$TARGET_HOST" "$(lc "$name")" ;;
+              launchpad)
+                printf 'git+ssh://%s@%s/~%s/+git/%s' "$TARGET_GIT_USER" "$TARGET_HOST" "$TARGET_OWNER" "$name" ;;
+              *) printf '' ;;   # huggingface：不支持 push 建库
+            esac
+          }
+
+          push_create() {
+            local url err
+            url=$(target_git_url)
+            if [ -z "$url" ]; then
+              NOTE="${NOTE:+$NOTE; }push-to-create not supported on $TARGET_NAME"
+              return 1
+            fi
+            prepare_local || return 1
+            log "push-to-create fallback: pushing $PUSH_BRANCH ($PUSH_SHA)"
+            if timeout 600 git -C "$LOCAL" push -q "$url" "$PUSH_SHA:refs/heads/$PUSH_BRANCH" 2>"$PUSH_ERR"; then
+              return 0
+            fi
+            err=$(head -c 300 "$PUSH_ERR" | tr '\r\n' '  ')
+            err=${err//"$TARGET_TOKEN"/***}
+            NOTE="${NOTE:+$NOTE; }push-to-create failed: $err"
+            echo "  $NOTE" >&2
+            return 1
+          }
+
+          # push 建出来的 Gitea / GitLab 仓库默认是 private 且没有描述：用 API 补上
+          finalize_after_push() {
+            local payload pid
+            case "$TARGET_KIND" in
+              gitea)
+                payload=$(jq -cn --arg d "$desc" '{description:$d, private:false}')
+                req PATCH "$API/repos/$TARGET_OWNER/$name" "$payload"
+                if [ "$HTTP_CODE" != 200 ]; then
+                  echo "::warning title=$TARGET_NAME/$name::repo created by push but setting description/visibility failed (HTTP $HTTP_CODE: $(body_msg))"
+                  NOTE="$NOTE (description/visibility not set)"
+                fi
+                ;;
+              gitlab)
+                req GET "$API/projects/$(urlenc "$TARGET_OWNER/$name")"
+                pid=""
+                if [ "$HTTP_CODE" = 200 ]; then pid=$(jq -r '.id // empty' "$BODY"); fi
+                if [ -n "$pid" ]; then
+                  payload=$(jq -cn --arg d "$desc" '{description:$d, visibility:"public"}')
+                  req PUT "$API/projects/$pid" "$payload"
+                fi
+                if [ -z "$pid" ] || [ "$HTTP_CODE" != 200 ]; then
+                  echo "::warning title=$TARGET_NAME/$name::repo created by push but setting description/visibility failed (HTTP $HTTP_CODE: $(body_msg))"
+                  NOTE="$NOTE (description/visibility not set)"
+                fi
+                ;;
+            esac
+          }
+
+          # ---- 6. 单个仓库的完整流程 --------------------------------------
+          STATUS=""
+          process_repo() {
+            local rc=0
+            STATUS=""; NOTE=""; AUTH_FAILED=0
+
+            if [ "$DRY_RUN" = true ]; then
+              STATUS=dry-run
+              NOTE="would create (description: ${desc:-<none>}; branch: $branch)"
+              return 0
+            fi
+
+            case "$TARGET_KIND" in
+              gitea)       create_gitea       || rc=$? ;;
+              gitlab)      create_gitlab      || rc=$? ;;
+              bitbucket)   create_bitbucket   || rc=$? ;;
+              gitoro)      create_gitoro      || rc=$? ;;
+              huggingface) create_huggingface || rc=$? ;;
+              *)
+                NOTE="no token-based create API for $TARGET_NAME (SSH key only)"
+                rc=2
+                ;;
+            esac
+
+            case "$rc" in
+              0)
+                STATUS=created
+                if [ "$TARGET_KIND" = huggingface ]; then NOTE="created ($HF_REPO_TYPE; HF API has no description field)"; fi
+                return 0 ;;
+              10)
+                STATUS=exists
+                NOTE="already exists - left untouched"
+                return 0 ;;
+            esac
+
+            if [ "$AUTH_FAILED" = 1 ]; then
+              STATUS=failed
+              NOTE="$NOTE (check $TOKEN_SECRET_NAME scope / expiry)"
+              return 0
+            fi
+
+            log "falling back to push-to-create for $name"
+            local api_note=$NOTE
+            if push_create; then
+              STATUS=created-by-push
+              NOTE="API create failed (${api_note:-n/a}); created by push of $PUSH_BRANCH"
+              finalize_after_push
+              return 0
+            fi
+            case "$TARGET_KIND" in
+              tangled|sourceforge)
+                STATUS=manual
+                NOTE="cannot be created automatically - create it manually on $TARGET_HOST. ${NOTE}"
+                ;;
+              *)
+                STATUS=failed
+                ;;
+            esac
+            return 0
+          }
+
+          # ---- 7. 主循环 --------------------------------------------------
+          summary="$RUNNER_TEMP/summary.md"
+          {
+            echo "### Create repos on $TARGET_NAME (\`$TARGET_HOST\`)"
+            echo ""
+            echo "| repo | result | note |"
+            echo "| --- | --- | --- |"
+          } > "$summary"
+
+          failed=0
+          for entry in "${entries[@]}"; do
+            if [[ "$entry" == */* ]]; then
+              gh_owner=${entry%%/*}
+              rname=${entry#*/}
+            else
+              gh_owner=$GH_OWNER_DEFAULT
+              rname=$entry
+            fi
+            if [[ ! "$rname" =~ ^[A-Za-z0-9._-]+$ ]] || [[ ! "$gh_owner" =~ ^[A-Za-z0-9-]+$ ]] \
+               || [ "$rname" = . ] || [ "$rname" = .. ]; then
+              echo "::error::invalid repository name: '$entry'"
+              echo "| \`$entry\` | ❌ failed | invalid repository name |" >> "$summary"
+              failed=$((failed + 1))
+              continue
+            fi
+
+            # GitHub：规范化名称、描述、默认分支
+            meta=""
+            gh_try=1
+            while :; do
+              if meta=$(gh api "repos/$gh_owner/$rname" 2>"$RUNNER_TEMP/gh.err"); then break; fi
+              if grep -q '404' "$RUNNER_TEMP/gh.err" || [ "$gh_try" -ge 3 ]; then meta=""; break; fi
+              sleep $((gh_try * 5)); gh_try=$((gh_try + 1))
+            done
+            if [ -z "$meta" ]; then
+              msg=$(head -c 200 "$RUNNER_TEMP/gh.err" | tr '\r\n' '  ')
+              echo "::error::$entry: cannot read GitHub repo $gh_owner/$rname ($msg)"
+              echo "| \`$entry\` | ❌ failed | GitHub repo not found / not readable |" >> "$summary"
+              failed=$((failed + 1))
+              continue
+            fi
+            name=$(jq -r '.name' <<<"$meta")
+            desc=$(jq -r '.description // ""' <<<"$meta" | tr -d '\000-\037')
+            branch=$(jq -r '.default_branch // ""' <<<"$meta")
+            LOCAL=""; PUSH_SHA=""; PUSH_BRANCH=""
+
+            log "$name: branch=${branch:-?} description='${desc}'"
+            process_repo
+
+            case "$STATUS" in
+              created|created-by-push) icon="✅" ;;
+              exists)                  icon="☑️" ;;
+              dry-run)                 icon="🧪" ;;
+              manual)                  icon="⚠️" ;;
+              *)                       icon="❌" ;;
+            esac
+            row_note=${NOTE//|/\\|}
+            echo "| \`$name\` | $icon $STATUS | ${row_note:--} |" >> "$summary"
+            echo "$TARGET_NAME/$name: $STATUS ${NOTE:+- $NOTE}"
+
+            case "$STATUS" in
+              failed)
+                echo "::error title=$TARGET_NAME/$name::create failed: $NOTE"
+                failed=$((failed + 1)) ;;
+              manual)
+                echo "::warning title=$TARGET_NAME/$name::$NOTE" ;;
+            esac
+            sleep 1
+          done
+
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$failed" -gt 0 ]; then
+            exit 1
+          fi
