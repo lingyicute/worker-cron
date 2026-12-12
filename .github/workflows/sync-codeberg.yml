@@ -52,7 +52,7 @@ jobs:
     name: Sync to ${{ matrix.name }}
     needs: gate
     if: ${{ needs.gate.outputs.quiet != 'true' && needs.gate.outputs.clean_hf != 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     permissions:
       contents: read
 
