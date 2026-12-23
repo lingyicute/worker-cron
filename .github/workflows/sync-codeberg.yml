@@ -402,6 +402,9 @@ jobs:
             if [ "$TARGET_KIND" = gitoro ]; then
               # Gitoro 列表接口需要认证
               resp=$(api_get "$url") || { echo "::error::Failed to list repos on $TARGET_NAME (token 需要 workspace/code 读权限)"; exit 1; }
+            elif [ "$TARGET_KIND" = gitea ] && [ "$TARGET_HOST" = git.disroot.org ]; then
+              # Disroot 要求所有 API 调用都必须认证
+              resp=$(api_get "$url") || { echo "::error::Failed to list repos on $TARGET_NAME (token 无效或权限不足)"; exit 1; }
             else
               resp=$(api_get_noauth "$url") || { echo "::error::Failed to list repos on $TARGET_NAME"; exit 1; }
             fi
