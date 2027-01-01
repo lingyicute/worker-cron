@@ -12,7 +12,7 @@ on:
       clean_huggingface:
         description: >-
           清理 huggingface：勾选后跳过所有其它平台（以及常规的 Hugging Face tarball 同步），
-          对 Hugging Face 仓库执行 super-squash（历史压成 1 个 commit）并永久删除旧的 LFS 文件，释放存储空间。
+          对 Hugging Face 仓库执行 super-squash（历史压成 1 个 commit）。
           仅手动触发时有效。
         type: boolean
         default: false
@@ -402,8 +402,8 @@ jobs:
             if [ "$TARGET_KIND" = gitoro ]; then
               # Gitoro 列表接口需要认证
               resp=$(api_get "$url") || { echo "::error::Failed to list repos on $TARGET_NAME (token 需要 workspace/code 读权限)"; exit 1; }
-            elif [ "$TARGET_KIND" = gitea ] && { [ "$TARGET_HOST" = git.disroot.org ] || [ "$TARGET_HOST" = codeberg.org ]; }; then
-              # Disroot 和 Codeberg 要求 API 调用进行认证
+            elif [ "$TARGET_KIND" = gitea ] && [ "$TARGET_HOST" = git.disroot.org ]; then
+              # Disroot 要求所有 API 调用都必须认证
               resp=$(api_get "$url") || { echo "::error::Failed to list repos on $TARGET_NAME (token 无效或权限不足)"; exit 1; }
             else
               resp=$(api_get_noauth "$url") || { echo "::error::Failed to list repos on $TARGET_NAME"; exit 1; }
@@ -866,7 +866,7 @@ jobs:
         repo: [repoPackage, MusicDatabase]
 
     steps:
-      - name: Super-squash history and permanently delete old LFS files
+      - name: Super-squash history
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE: ${{ matrix.repo }}
@@ -963,51 +963,7 @@ jobs:
             echo "already a single commit, skip super-squash"
           fi
 
-          # 3. 列出所有 LFS 对象（分页：Link 响应头里的 rel="next"）
-          lfs_all="$RUNNER_TEMP/lfs-all.jsonl"
-          : > "$lfs_all"
-          next="$HF_API/lfs-files"
-          while [ -n "$next" ]; do
-            retry hf_call GET "$body" "$hdr" "$next"
-            jq -c '.[]' "$body" >> "$lfs_all"
-            next=$(tr -d '\r' < "$hdr" | sed -n 's/^[Ll]ink:.*<\([^>]*\)>; *rel="next".*/\1/p' | head -n1 || true)
-          done
-          total_n=$(wc -l < "$lfs_all")
-          total_size=$(jq -s 'map(.size) | add // 0' "$lfs_all")
-          echo "LFS objects before cleanup: $total_n files, $total_size bytes"
-
-          if [ -z "$current_oid" ]; then
-            echo "no current LFS pointer known, skip deleting LFS files"
-            exit 0
-          fi
-          # 安全检查：列表里必须能找到当前在用的对象，否则不删（避免列表不完整时误删一切）
-          if ! jq -e --arg o "$current_oid" 'select(.oid == $o)' "$lfs_all" >/dev/null; then
-            echo "::error::current LFS object $current_oid not found in lfs-files list; refusing to delete anything"
-            exit 1
-          fi
-
-          # 4. 永久删除「oid 不是当前在用对象」的 LFS 文件（按 fileOid 去重，每批 1000）
-          del_list="$RUNNER_TEMP/lfs-del.json"
-          jq -s --arg o "$current_oid" '
-            (map(select(.oid == $o) | .fileOid) | unique) as $keep
-            | map(select((.oid != $o) and ((.fileOid as $f | $keep | index($f)) | not)))
-            | unique_by(.fileOid)' "$lfs_all" > "$del_list"
-          del_n=$(jq 'length' "$del_list")
-          del_size=$(jq 'map(.size) | add // 0' "$del_list")
-          echo "stale LFS objects to delete: $del_n files, $del_size bytes"
-
-          if [ "$del_n" -gt 0 ]; then
-            for start in $(seq 0 1000 $((del_n - 1))); do
-              payload=$(jq -c --argjson s "$start" \
-                '{deletions: {sha: (.[$s:$s+1000] | map(.fileOid)), rewriteHistory: true}}' "$del_list")
-              retry hf_call POST "$body" "$hdr" "$HF_API/lfs-files/batch" "$payload"
-              echo "  deleted batch starting at $start"
-            done
-          fi
-
           {
             echo "### :broom: Hugging Face storage released - \`$HF_OWNER/$HF_SPACE\`"
             echo "- branch: \`$branch\`, commits: $count -> 1"
-            echo "- kept LFS object: \`$current_oid\`"
-            echo "- LFS files deleted: $del_n ($del_size bytes)"
           } >> "$GITHUB_STEP_SUMMARY"
