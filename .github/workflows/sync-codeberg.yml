@@ -206,6 +206,15 @@ jobs:
           REQUEST_DELAY=0.5     # 对目标站连续请求之间的间隔（秒）
           MAX_ATTEMPTS=5
 
+          # Codeberg 部署了 UA 白名单：对 codeberg.org 的 API 与 Git HTTP(S) 请求统一使用一个已知可用 UA
+          CODEBERG_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+          CURL_UA_ARGS=()
+          GIT_UA_ARGS=()
+          if [ "$TARGET_HOST" = "codeberg.org" ]; then
+            CURL_UA_ARGS=(-A "$CODEBERG_UA")
+            GIT_UA_ARGS=(-c "http.userAgent=$CODEBERG_UA")
+          fi
+
           if [ -z "$TARGET_TOKEN" ]; then
             echo "::error::Secret $TOKEN_SECRET_NAME is not set (needed for $TARGET_NAME)"
             exit 1
@@ -258,7 +267,7 @@ jobs:
             local url=$1 n=1 code wait
             local body="$RUNNER_TEMP/api.body" hdr="$RUNNER_TEMP/api.hdr"
             while :; do
-              code=$(curl -sS -o "$body" -D "$hdr" -w '%{http_code}' \
+              code=$(curl "${CURL_UA_ARGS[@]}" -sS -o "$body" -D "$hdr" -w '%{http_code}' \
                 -H "$auth_header" "$url") || code=000
               if [ "$code" = 200 ]; then
                 cat "$body"
@@ -283,7 +292,7 @@ jobs:
             local url=$1 n=1 code wait
             local body="$RUNNER_TEMP/api.body" hdr="$RUNNER_TEMP/api.hdr"
             while :; do
-              code=$(curl -sS -o "$body" -D "$hdr" -w '%{http_code}' \
+              code=$(curl "${CURL_UA_ARGS[@]}" -sS -o "$body" -D "$hdr" -w '%{http_code}' \
                  "$url") || code=000
               if [ "$code" = 200 ]; then
                 cat "$body"
@@ -311,7 +320,7 @@ jobs:
           unprotect_branch() {
             local pid=$1 branch=$2 enc code
             enc=$(jq -rn --arg b "$branch" '$b|@uri')
-            code=$(curl -sS -o "$RUNNER_TEMP/unprotect.body" -w '%{http_code}' \
+            code=$(curl "${CURL_UA_ARGS[@]}" -sS -o "$RUNNER_TEMP/unprotect.body" -w '%{http_code}' \
               -X DELETE -H "$auth_header" \
               "https://$TARGET_HOST/api/v4/projects/$pid/protected_branches/$enc") || code=000
             case "$code" in
@@ -517,7 +526,7 @@ jobs:
             # ---- 3. 只问目标站这一个分支的 sha（git ls-remote） ----
             if [ "$TARGET_KIND" = tangled ] || [ "$TARGET_KIND" = sourceforge ] || [ "$TARGET_KIND" = launchpad ]; then
               # 同一次 ls-remote 里顺带取 HEAD 的 symref（= 目标站上的默认分支）
-              if ! ls=$(retry git ls-remote --symref "$target_url" HEAD "refs/heads/$gh_branch" 2>"$RUNNER_TEMP/lsremote.err"); then
+              if ! ls=$(retry git "${GIT_UA_ARGS[@]}" ls-remote --symref "$target_url" HEAD "refs/heads/$gh_branch" 2>"$RUNNER_TEMP/lsremote.err"); then
                 echo "::error::$name: git ls-remote on $TARGET_NAME failed: $(head -c 300 "$RUNNER_TEMP/lsremote.err")"
                 failed=$((failed + 1))
                 continue
@@ -530,7 +539,7 @@ jobs:
                 continue
               fi
             else
-              if ! ls=$(retry git ls-remote "$target_url" "refs/heads/$gh_branch" 2>/dev/null); then
+              if ! ls=$(retry git "${GIT_UA_ARGS[@]}" ls-remote "$target_url" "refs/heads/$gh_branch" 2>/dev/null); then
                 echo "::error::$name: git ls-remote on $TARGET_NAME failed"
                 failed=$((failed + 1))
                 continue
